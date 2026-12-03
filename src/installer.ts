@@ -7,7 +7,11 @@ import {
   accessSync,
   chmodSync,
   constants as fsConstants,
+  lstatSync,
+  mkdtempSync,
   readdirSync,
+  readFileSync,
+  rmSync,
   statSync
 } from 'fs';
 import path from 'path';
@@ -33,8 +37,24 @@ interface ReleaseIndexResponse {
   'releases-index': ReleaseIndexEntry[];
 }
 
+interface RuntimeReleasesResponse {
+  releases?: {
+    runtime?: {version?: string} | null;
+    'aspnetcore-runtime'?: {version?: string} | null;
+  }[];
+}
+
 const QUALITY_INPUT_MINIMAL_MAJOR_TAG = 6;
 const LATEST_PATCH_SYNTAX_MINIMAL_MAJOR_TAG = 5;
+
+function hasAspNetCoreRuntime(version: string): boolean {
+  const match = version.match(/^(\d+)\.(\d+)/);
+  return (
+    !match ||
+    Number(match[1]) > 2 ||
+    (Number(match[1]) === 2 && Number(match[2]) >= 1)
+  );
+}
 
 function channelForMajor(major: string): string {
   // Starting with .NET 5, the minor version is always zero.
@@ -347,11 +367,97 @@ export abstract class DotnetInstallDir {
     windows: path.join(process.env['PROGRAMFILES'] + '', 'dotnet')
   };
 
-  public static readonly dirPath = process.env['DOTNET_INSTALL_DIR']
-    ? DotnetInstallDir.convertInstallPathToAbsolute(
+  private static resolvedDirPath: string | undefined;
+
+  // Resolved on first use so a job that installs nothing never touches the disk.
+  public static get dirPath(): string {
+    DotnetInstallDir.resolvedDirPath ??= DotnetInstallDir.resolveDirPath();
+    return DotnetInstallDir.resolvedDirPath;
+  }
+
+  private static resolveDirPath(): string {
+    if (process.env['DOTNET_INSTALL_DIR']) {
+      return DotnetInstallDir.convertInstallPathToAbsolute(
         process.env['DOTNET_INSTALL_DIR']
-      )
-    : DotnetInstallDir.default[PLATFORM];
+      );
+    }
+
+    const systemPath = DotnetInstallDir.default[PLATFORM];
+    const homePath = DotnetInstallDir.homeInstallPath();
+
+    // A relative default (unset HOME/PROGRAMFILES) would probe the cwd.
+    if (
+      path.isAbsolute(systemPath) &&
+      DotnetInstallDir.isWritableLocation(systemPath)
+    ) {
+      return systemPath;
+    }
+
+    // On macOS both candidates are the same path, already probed above.
+    const hasFallback = !!homePath && homePath !== systemPath;
+
+    if (hasFallback && DotnetInstallDir.isWritableLocation(homePath!)) {
+      core.warning(
+        `The default .NET install directory '${systemPath}' is not writable by the current user. Falling back to '${homePath}'; .NET preinstalled in the default location will no longer be used. Set the DOTNET_INSTALL_DIR environment variable to override this location.`
+      );
+      return homePath!;
+    }
+
+    // Not setFailed: the install may still succeed, so let it report the error.
+    core.warning(
+      hasFallback
+        ? `Neither the default .NET install directory '${systemPath}' nor '${homePath}' is writable by the current user. Keeping '${systemPath}', but the installation is likely to fail. Set the DOTNET_INSTALL_DIR environment variable to a writable location.`
+        : `The default .NET install directory '${systemPath}' is not writable by the current user. Keeping it, but the installation is likely to fail. Set the DOTNET_INSTALL_DIR environment variable to a writable location.`
+    );
+    return systemPath;
+  }
+
+  private static homeInstallPath(): string | undefined {
+    try {
+      const home = os.homedir();
+      // An empty HOME resolves against the cwd; a root HOME gives '/.dotnet'.
+      if (!path.isAbsolute(home) || home === path.parse(home).root) {
+        return undefined;
+      }
+      return path.join(home, '.dotnet');
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Writability is tested by creating a directory. accessSync is not enough: it
+  // ignores Windows ACLs, so it reports success where the install would fail.
+  private static isWritableLocation(installDir: string): boolean {
+    let existingPath = path.resolve(installDir);
+
+    try {
+      // lstat also matches a broken symlink. existsSync does not, and the walk
+      // would skip past it to a writable parent and wrongly report success.
+      while (!lstatSync(existingPath, {throwIfNoEntry: false})) {
+        const parentPath = path.dirname(existingPath);
+        if (parentPath === existingPath) return false;
+        existingPath = parentPath;
+      }
+    } catch {
+      return false;
+    }
+
+    let probeDir: string | undefined;
+    try {
+      probeDir = mkdtempSync(path.join(existingPath, '.setup-dotnet-probe-'));
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (probeDir) {
+        try {
+          rmSync(probeDir, {recursive: true, force: true});
+        } catch {
+          // Throwing here would discard the result already returned above.
+        }
+      }
+    }
+  }
 
   private static convertInstallPathToAbsolute(installDir: string): string {
     if (path.isAbsolute(installDir)) return path.normalize(installDir);
@@ -410,10 +516,6 @@ function isExecutableFile(filePath: string): boolean {
 export class DotnetCoreInstaller {
   private static readonly FeatureBandSyntax = /^(\d+)\.(\d+)\.(\d)xx$/;
 
-  static {
-    DotnetInstallDir.setEnvironmentVariable();
-  }
-
   constructor(
     private version: string,
     private quality: QualityOptions,
@@ -421,7 +523,8 @@ export class DotnetCoreInstaller {
     private dotnetChannel?: string,
     private checkLatest: boolean = true,
     private minimumVersion?: string,
-    private rollForward?: string
+    private rollForward?: string,
+    private skipLtsPrepass: boolean = false
   ) {
     this.version = version.trim();
   }
@@ -614,6 +717,10 @@ export class DotnetCoreInstaller {
       );
     }
 
+    return this.findMatchingVersion(allowed);
+  }
+
+  private findMatchingVersion(allowed: string[]): string | null {
     if (semver.valid(this.version)) {
       return allowed.find(version => version === this.version) ?? null;
     }
@@ -685,7 +792,71 @@ export class DotnetCoreInstaller {
     return null;
   }
 
+  private getInstalledRuntimeVersions(framework: string): string[] {
+    const runtimeDir = path.join(DotnetInstallDir.dirPath, 'shared', framework);
+    try {
+      return readdirSync(runtimeDir, {withFileTypes: true})
+        .filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+        .map(entry => entry.name)
+        .filter(version => semver.valid(version) !== null)
+        .filter(version =>
+          isFile(path.join(runtimeDir, version, `${framework}.deps.json`))
+        );
+    } catch {
+      core.debug(`Unable to read the runtime directory '${runtimeDir}'.`);
+      return [];
+    }
+  }
+
+  private findLocalRuntimeVersion(): string | null {
+    if (!this.hasDotnetMuxer()) {
+      return null;
+    }
+    const dotnetVersions = this.getInstalledRuntimeVersions(
+      'Microsoft.NETCore.App'
+    );
+    const aspnetVersions = this.getInstalledRuntimeVersions(
+      'Microsoft.AspNetCore.App'
+    );
+    // Preview pairs can have different build numbers, so a preview ASP.NET Core
+    // runtime is paired with the .NET runtime declared in its runtimeconfig.json.
+    const pairedVersions = new Set([
+      ...aspnetVersions,
+      ...aspnetVersions
+        .filter(version => semver.prerelease(version))
+        .flatMap(version => this.getDeclaredRuntimeVersion(version) ?? [])
+    ]);
+    return this.findMatchingVersion(
+      dotnetVersions.filter(
+        version => !hasAspNetCoreRuntime(version) || pairedVersions.has(version)
+      )
+    );
+  }
+
+  private getDeclaredRuntimeVersion(aspnetVersion: string): string | undefined {
+    const configPath = path.join(
+      DotnetInstallDir.dirPath,
+      'shared',
+      'Microsoft.AspNetCore.App',
+      aspnetVersion,
+      'Microsoft.AspNetCore.App.runtimeconfig.json'
+    );
+    try {
+      const framework = JSON.parse(readFileSync(configPath, 'utf8'))
+        .runtimeOptions?.framework;
+      return framework?.name === 'Microsoft.NETCore.App'
+        ? framework.version
+        : undefined;
+    } catch {
+      core.debug(`Unable to read the runtime pairing from '${configPath}'.`);
+      return undefined;
+    }
+  }
+
   public async installDotnet(): Promise<string | null> {
+    // Before findLocalSdkVersion(), which looks under the resolved directory.
+    DotnetInstallDir.setEnvironmentVariable();
+
     const isCrossArch =
       !!this.architecture &&
       normalizeArch(this.architecture) !== normalizeArch(os.arch());
@@ -720,29 +891,34 @@ export class DotnetCoreInstaller {
       : [];
     /**
      * Install dotnet runtime first in order to get
-     * the latest stable version of dotnet CLI
+     * the latest stable version of dotnet CLI.
+     * Opt-out via skip-lts-prepass when this safeguard isn't needed.
      */
-    const runtimeInstallOutput = await new DotnetInstallScript()
-      .useArchitecture(this.architecture)
-      // If dotnet CLI is already installed - avoid overwriting it
-      .useArguments(
-        IS_WINDOWS ? '-SkipNonVersionedFiles' : '--skip-non-versioned-files'
-      )
-      // Install only runtime + CLI
-      .useArguments(IS_WINDOWS ? '-Runtime' : '--runtime', 'dotnet')
-      // Use latest stable version
-      .useArguments(IS_WINDOWS ? '-Channel' : '--channel', 'LTS')
-      .useArguments(...architectureArguments)
-      .execute();
+    if (!this.skipLtsPrepass) {
+      const runtimeInstallOutput = await new DotnetInstallScript()
+        .useArchitecture(this.architecture)
+        // If dotnet CLI is already installed - avoid overwriting it
+        .useArguments(
+          IS_WINDOWS ? '-SkipNonVersionedFiles' : '--skip-non-versioned-files'
+        )
+        // Install only runtime + CLI
+        .useArguments(IS_WINDOWS ? '-Runtime' : '--runtime', 'dotnet')
+        // Use latest stable version
+        .useArguments(IS_WINDOWS ? '-Channel' : '--channel', 'LTS')
+        .useArguments(...architectureArguments)
+        .execute();
 
-    if (runtimeInstallOutput.exitCode) {
-      /**
-       * dotnetInstallScript will install CLI and runtime even if previous script haven't succeded,
-       * so at this point it's too early to throw an error
-       */
-      core.warning(
-        `Failed to install dotnet runtime + cli, exit code: ${runtimeInstallOutput.exitCode}. ${runtimeInstallOutput.stderr}`
-      );
+      if (runtimeInstallOutput.exitCode) {
+        /**
+         * dotnetInstallScript will install CLI and runtime even if previous script haven't succeded,
+         * so at this point it's too early to throw an error
+         */
+        core.warning(
+          `Failed to install dotnet runtime + cli, exit code: ${runtimeInstallOutput.exitCode}. ${runtimeInstallOutput.stderr}`
+        );
+      }
+    } else {
+      core.info('Skipping LTS runtime pre-pass (skip-lts-prepass: true).');
     }
 
     /**
@@ -767,6 +943,161 @@ export class DotnetCoreInstaller {
     }
 
     return this.parseInstalledVersion(dotnetInstallOutput.stdout);
+  }
+
+  public async installRuntime(): Promise<string | null> {
+    this.validateRuntimeVersion();
+    DotnetInstallDir.setEnvironmentVariable();
+    const isCrossArch =
+      !!this.architecture &&
+      normalizeArch(this.architecture) !== normalizeArch(os.arch());
+
+    if (!this.checkLatest && !isCrossArch) {
+      const localVersion = this.findLocalRuntimeVersion();
+      if (localVersion) {
+        core.info(
+          `'check-latest' is false and locally installed .NET runtimes (${localVersion}) satisfy the '${this.version}' request. Skipping download.`
+        );
+        return localVersion;
+      }
+      core.info(
+        `'check-latest' is false but no complete local runtime installation satisfies the '${this.version}' request. Falling back to online installation.`
+      );
+    }
+
+    const versionResolver = new DotnetVersionResolver(
+      this.version,
+      this.quality,
+      this.dotnetChannel
+    );
+    const dotnetVersion = await versionResolver.createDotnetVersion();
+    if (this.quality && !dotnetVersion.qualityFlag) {
+      core.warning(
+        `The 'dotnet-quality' input can be used only with .NET runtime channels in A.B, A.B.x, A or A.x formats where the major tag is higher than 5, or 'latest' resolving to such a channel. You specified: ${dotnetVersion.value}. 'dotnet-quality' input is ignored for this runtime.`
+      );
+    }
+
+    const installAspNetCore = hasAspNetCoreRuntime(dotnetVersion.value);
+    const aspnetVersion = installAspNetCore
+      ? await this.resolveAspNetCoreVersion(dotnetVersion)
+      : undefined;
+    if (!installAspNetCore) {
+      core.warning(
+        `ASP.NET Core shared runtimes are not available before .NET Core 2.1. Installing only the .NET runtime for '${this.version}'.`
+      );
+    }
+
+    const architectureArguments = isCrossArch
+      ? [
+          IS_WINDOWS ? '-InstallDir' : '--install-dir',
+          IS_WINDOWS
+            ? `"${path.join(DotnetInstallDir.dirPath, this.architecture!)}"`
+            : path.join(DotnetInstallDir.dirPath, this.architecture!)
+        ]
+      : [];
+
+    // Install the .NET runtime (Microsoft.NETCore.App) first, then the
+    // ASP.NET Core runtime (Microsoft.AspNetCore.App)
+    const dotnetRuntimeStdout = await this.installSharedRuntime(
+      'dotnet',
+      dotnetVersion,
+      architectureArguments
+    );
+    if (aspnetVersion) {
+      await this.installSharedRuntime(
+        'aspnetcore',
+        aspnetVersion,
+        architectureArguments
+      );
+    }
+
+    // The output remains the base runtime version, even when build numbers differ.
+    return this.parseInstalledVersion(dotnetRuntimeStdout);
+  }
+
+  // Runs before the resolver, whose errors name 'dotnet-version'.
+  private validateRuntimeVersion(): void {
+    if (
+      this.version.toLowerCase() === 'latest' ||
+      semver.validRange(this.version)
+    ) {
+      return;
+    }
+    // Feature bands (A.B.Cxx) exist only for SDKs, so the install script can't resolve them for runtimes.
+    const reason = DotnetCoreInstaller.FeatureBandSyntax.test(this.version)
+      ? ` The A.B.Cxx feature band syntax applies only to .NET SDKs and is supported only by 'dotnet-version'.`
+      : '';
+    throw new Error(
+      `The 'dotnet-runtime' was supplied in invalid format: ${this.version}!${reason} Supported syntax: A.B.C, A.B, A.B.x, A, A.x, latest`
+    );
+  }
+
+  private async resolveAspNetCoreVersion(
+    dotnetVersion: DotnetVersion
+  ): Promise<DotnetVersion> {
+    const version = dotnetVersion.value;
+    if (!semver.valid(version) || !semver.prerelease(version)) {
+      return dotnetVersion;
+    }
+
+    const channel = `${semver.major(version)}.${semver.minor(version)}`;
+    const httpClient = new hc.HttpClient('actions/setup-dotnet', [], {
+      allowRetries: true,
+      maxRetries: 3
+    });
+    try {
+      const response = await httpClient.getJson<RuntimeReleasesResponse>(
+        `https://builds.dotnet.microsoft.com/dotnet/release-metadata/${channel}/releases.json`
+      );
+      const releases = response.result?.releases;
+      const release = Array.isArray(releases)
+        ? releases.find(entry => entry?.runtime?.version === version)
+        : undefined;
+      const aspnetVersion = release?.['aspnetcore-runtime']?.version;
+      if (
+        response.statusCode === 200 &&
+        typeof aspnetVersion === 'string' &&
+        semver.valid(aspnetVersion)
+      ) {
+        return {...dotnetVersion, value: aspnetVersion};
+      }
+      core.warning(
+        `No ASP.NET Core release mapping was found for '${version}' (HTTP ${response.statusCode}). Trying the same exact version for this potentially unpublished build; installation failures remain fatal.`
+      );
+    } catch (error) {
+      core.warning(
+        `Unable to resolve the ASP.NET Core release paired with '${version}': ${error instanceof Error ? error.message : String(error)}. Trying the same exact version; installation failures remain fatal.`
+      );
+    } finally {
+      httpClient.dispose();
+    }
+    return dotnetVersion;
+  }
+
+  private async installSharedRuntime(
+    runtime: 'dotnet' | 'aspnetcore',
+    dotnetVersion: DotnetVersion,
+    architectureArguments: string[]
+  ): Promise<string> {
+    const runtimeInstallOutput = await new DotnetInstallScript()
+      .useArchitecture(this.architecture)
+      // If dotnet CLI is already installed - avoid overwriting it
+      .useArguments(
+        IS_WINDOWS ? '-SkipNonVersionedFiles' : '--skip-non-versioned-files'
+      )
+      .useArguments(IS_WINDOWS ? '-Runtime' : '--runtime', runtime)
+      // Use version provided by user
+      .useVersion(dotnetVersion, dotnetVersion.qualityFlag ? this.quality : '')
+      .useArguments(...architectureArguments)
+      .execute();
+
+    if (runtimeInstallOutput.exitCode) {
+      throw new Error(
+        `Failed to install ${runtime} runtime, exit code: ${runtimeInstallOutput.exitCode}. ${runtimeInstallOutput.stderr}`
+      );
+    }
+
+    return runtimeInstallOutput.stdout;
   }
 
   private parseInstalledVersion(stdout: string): string | null {
