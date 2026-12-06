@@ -11,6 +11,7 @@ import {
 import each from 'jest-each';
 import semver from 'semver';
 import fspromises from 'fs/promises';
+import type {Stats} from 'fs';
 import os from 'os';
 import path from 'path';
 
@@ -32,34 +33,87 @@ jest.unstable_mockModule('@actions/core', () => ({
 jest.unstable_mockModule('@actions/io', () => ({
   which: jest.fn()
 }));
+// Keeps resolution of the releases index deterministic and offline.
+const releasesIndex = {
+  'releases-index': [
+    {
+      'channel-version': '12.0',
+      'support-phase': 'preview',
+      'release-type': 'lts'
+    },
+    {
+      'channel-version': '11.0',
+      'support-phase': 'active',
+      'release-type': 'sts'
+    },
+    {
+      'channel-version': '10.0',
+      'support-phase': 'active',
+      'release-type': 'lts'
+    },
+    {'channel-version': '9.0', 'support-phase': 'eol', 'release-type': 'sts'}
+  ]
+};
+jest.unstable_mockModule('@actions/http-client', () => ({
+  // A plain class, so jest.resetAllMocks() does not clear the response.
+  HttpClient: class {
+    async getJson() {
+      return {statusCode: 200, result: releasesIndex, headers: {}};
+    }
+  }
+}));
 jest.unstable_mockModule('fs', () => {
   const actual = jest.requireActual('fs') as typeof import('fs');
   const chmodSync = jest.fn();
+  const lstatSync = jest.fn(actual.lstatSync);
+  const mkdtempSync = jest.fn(actual.mkdtempSync);
+  const rmSync = jest.fn(actual.rmSync);
   const readdirSync = jest.fn();
+  const readFileSync = jest.fn(actual.readFileSync);
   const existsSync = jest.fn(() => true);
   const statSync = jest.fn(() => ({isFile: () => true}));
   const accessSync = jest.fn();
-  return {
+  const mocked = {
     ...actual,
     chmodSync,
+    lstatSync,
+    mkdtempSync,
+    rmSync,
     readdirSync,
+    readFileSync,
     existsSync,
     statSync,
-    accessSync,
-    default: {
-      ...actual,
-      chmodSync,
-      readdirSync,
-      existsSync,
-      statSync,
-      accessSync
-    }
+    accessSync
   };
+  return {
+    ...mocked,
+    default: mocked
+  };
+});
+
+jest.unstable_mockModule('os', () => {
+  const actual = jest.requireActual('os') as typeof import('os');
+  // os.homedir() reads the real environment, not jest's process.env.
+  const homedir = jest.fn(actual.homedir);
+  // Resolved per call, so spies placed on the real module still take effect.
+  const arch = () => actual.arch();
+  return {...actual, homedir, arch, default: {...actual, homedir, arch}};
+});
+
+// Allows tests to re-import the installer as if running on another OS.
+let platformOverride: 'windows' | 'linux' | 'mac' | undefined;
+jest.unstable_mockModule('../src/utils.js', () => {
+  const actual = jest.requireActual(
+    '../src/utils.js'
+  ) as typeof import('../src/utils.js');
+  const platform = platformOverride ?? actual.PLATFORM;
+  return {...actual, PLATFORM: platform, IS_WINDOWS: platform === 'windows'};
 });
 
 const exec = await import('@actions/exec');
 const core = await import('@actions/core');
 const io = await import('@actions/io');
+const hc = await import('@actions/http-client');
 const fs = await import('fs');
 const installer = await import('../src/installer.js');
 const {IS_WINDOWS} = await import('../src/utils.js');
@@ -561,7 +615,7 @@ describe('installer tests', () => {
         getExecOutputSpy.mockImplementation(() =>
           Promise.resolve({
             exitCode: 0,
-            stdout: 'Fictitious dotnet version 1.2.3 is installed',
+            stdout: 'Fictitious dotnet version 99.0.100 is installed',
             stderr: ''
           })
         );
@@ -1218,6 +1272,395 @@ describe('installer tests', () => {
           }
         );
       });
+
+      describe('global.json online resolution tests', () => {
+        const mockInstalledVersion = (version: string) =>
+          getExecOutputSpy.mockImplementation(() =>
+            Promise.resolve({
+              exitCode: 0,
+              stdout: `Fictitious dotnet version ${version} is installed`,
+              stderr: ''
+            })
+          );
+        const installArguments = () =>
+          (getExecOutputSpy.mock.calls.at(-1)![1] as string[]).join(' ');
+        const channelArgument = (channel: string) =>
+          IS_WINDOWS ? `-Channel ${channel}` : `--channel ${channel}`;
+
+        beforeEach(() => {
+          readdirSyncSpy.mockReturnValue(makeDirents([]));
+        });
+
+        it('installs the newest active channel for latestMajor even when it is STS', async () => {
+          mockInstalledVersion('11.0.100');
+
+          const installedVersion = await new installer.DotnetCoreInstaller(
+            '',
+            '',
+            undefined,
+            undefined,
+            true,
+            '10.0.100',
+            'latestMajor'
+          ).installDotnet();
+
+          expect(installedVersion).toBe('11.0.100');
+          expect(installArguments()).toContain(channelArgument('11.0'));
+        });
+
+        it('keeps installing from the LTS channel for an empty version without latestMajor', async () => {
+          mockInstalledVersion('10.0.100');
+
+          await new installer.DotnetCoreInstaller(
+            '',
+            '',
+            undefined,
+            undefined,
+            true
+          ).installDotnet();
+
+          expect(installArguments()).toContain(channelArgument('LTS'));
+        });
+
+        it('fails when the installed SDK in the newest channel is below the global.json minimum', async () => {
+          mockInstalledVersion('11.0.100');
+
+          await expect(
+            new installer.DotnetCoreInstaller(
+              '',
+              '',
+              undefined,
+              undefined,
+              true,
+              '11.0.200',
+              'latestMajor'
+            ).installDotnet()
+          ).rejects.toThrow(
+            'The installed .NET SDK 11.0.100 is older than the global.json minimum version 11.0.200.'
+          );
+        });
+
+        it('accepts an installed SDK equal to the global.json minimum', async () => {
+          mockInstalledVersion('11.0.200');
+
+          const installedVersion = await new installer.DotnetCoreInstaller(
+            '',
+            '',
+            undefined,
+            undefined,
+            true,
+            '11.0.200',
+            'latestMajor'
+          ).installDotnet();
+
+          expect(installedVersion).toBe('11.0.200');
+        });
+      });
+
+      describe('skip-lts-prepass tests', () => {
+        it('should run the LTS pre-pass by default (skip-lts-prepass not set)', async () => {
+          const inputVersion = '9.0.100';
+          const inputQuality = '';
+          const stdout = `Fictitious dotnet version ${inputVersion} is installed`;
+
+          getExecOutputSpy.mockImplementation(() => {
+            return Promise.resolve({exitCode: 0, stdout, stderr: ''});
+          });
+          maxSatisfyingSpy.mockImplementation(() => inputVersion);
+
+          const dotnetInstaller = new installer.DotnetCoreInstaller(
+            inputVersion,
+            inputQuality
+          );
+          await dotnetInstaller.installDotnet();
+
+          expect(getExecOutputSpy).toHaveBeenCalledTimes(2);
+          const ltsCallArguments = (
+            getExecOutputSpy.mock.calls[0][1] as string[]
+          ).join(' ');
+          expect(ltsCallArguments).toContain(
+            IS_WINDOWS ? '-Channel LTS' : '--channel LTS'
+          );
+        });
+
+        it('should skip the LTS pre-pass and install only the requested version when skip-lts-prepass is true', async () => {
+          const inputVersion = '9.0.100';
+          const inputQuality = '';
+          const stdout = `Fictitious dotnet version ${inputVersion} is installed`;
+
+          getExecOutputSpy.mockImplementation(() => {
+            return Promise.resolve({exitCode: 0, stdout, stderr: ''});
+          });
+          maxSatisfyingSpy.mockImplementation(() => inputVersion);
+
+          const dotnetInstaller = new installer.DotnetCoreInstaller(
+            inputVersion,
+            inputQuality,
+            undefined,
+            undefined,
+            true,
+            undefined,
+            undefined,
+            true
+          );
+          const installedVersion = await dotnetInstaller.installDotnet();
+
+          expect(getExecOutputSpy).toHaveBeenCalledTimes(1);
+          const scriptArguments = (
+            getExecOutputSpy.mock.calls[0][1] as string[]
+          ).join(' ');
+          expect(scriptArguments).not.toContain('LTS');
+          expect(scriptArguments).toContain(
+            IS_WINDOWS
+              ? `-Version ${inputVersion}`
+              : `--version ${inputVersion}`
+          );
+          expect(installedVersion).toBe(inputVersion);
+        });
+
+        it('should skip the LTS pre-pass for a cross-architecture install', async () => {
+          const inputVersion = '9.0.100';
+          const inputQuality = '';
+          const inputArchitecture =
+            installer.normalizeArch(os.arch()) === 'x64' ? 'arm64' : 'x64';
+          const stdout = `Fictitious dotnet version ${inputVersion} is installed`;
+
+          getExecOutputSpy.mockImplementation(() => {
+            return Promise.resolve({exitCode: 0, stdout, stderr: ''});
+          });
+          maxSatisfyingSpy.mockImplementation(() => inputVersion);
+
+          const dotnetInstaller = new installer.DotnetCoreInstaller(
+            inputVersion,
+            inputQuality,
+            inputArchitecture,
+            undefined,
+            true,
+            undefined,
+            undefined,
+            true
+          );
+          await dotnetInstaller.installDotnet();
+
+          expect(getExecOutputSpy).toHaveBeenCalledTimes(1);
+          const scriptArguments = (
+            getExecOutputSpy.mock.calls[0][1] as string[]
+          ).join(' ');
+          expect(scriptArguments).not.toContain('LTS');
+          expect(scriptArguments).toContain(
+            IS_WINDOWS ? '-Architecture' : '--architecture'
+          );
+        });
+
+        it('should skip the LTS pre-pass for each requested version', async () => {
+          const inputQuality = '';
+
+          getExecOutputSpy.mockImplementation(() => {
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: `Fictitious dotnet version installed`,
+              stderr: ''
+            });
+          });
+          maxSatisfyingSpy.mockImplementation(() => '9.0.100');
+
+          for (const version of ['8.0.100', '9.0.100']) {
+            const dotnetInstaller = new installer.DotnetCoreInstaller(
+              version,
+              inputQuality,
+              undefined,
+              undefined,
+              true,
+              undefined,
+              undefined,
+              true
+            );
+            await dotnetInstaller.installDotnet();
+          }
+
+          // 2 versions x 1 call each (no LTS pre-pass call for either)
+          expect(getExecOutputSpy).toHaveBeenCalledTimes(2);
+          for (const call of getExecOutputSpy.mock.calls) {
+            expect((call[1] as string[]).join(' ')).not.toContain('LTS');
+          }
+        });
+      });
+    });
+
+    describe('installRuntime() tests', () => {
+      const readdirSyncSpy = fs.readdirSync as unknown as jest.Mock;
+      const statSyncSpy = fs.statSync as unknown as jest.Mock;
+      const accessSyncSpy = fs.accessSync as unknown as jest.Mock;
+      const scriptArgs = () =>
+        getExecOutputSpy.mock.calls.map(call =>
+          (call[1] as string[]).join(' ')
+        );
+      const arg = (name: string, value: string) =>
+        IS_WINDOWS ? `-${name} ${value}` : `--${name.toLowerCase()} ${value}`;
+
+      beforeEach(() => {
+        jest.clearAllMocks();
+        delete process.env['DOTNET_INSTALL_DIR'];
+        whichSpy.mockImplementation(() => Promise.resolve('PathToShell'));
+        chmodSyncSpy.mockImplementation(() => {});
+        readdirSyncSpy.mockReturnValue([]);
+        statSyncSpy.mockReturnValue({isFile: () => true});
+        accessSyncSpy.mockImplementation(() => undefined);
+        getExecOutputSpy.mockImplementation(() =>
+          Promise.resolve({
+            exitCode: 0,
+            stdout: 'Installed version is 8.0.11',
+            stderr: ''
+          })
+        );
+      });
+
+      afterAll(() => {
+        jest.resetAllMocks();
+      });
+
+      it('should install the .NET and ASP.NET Core runtimes and set DOTNET_INSTALL_DIR', async () => {
+        const installedVersion = await new installer.DotnetCoreInstaller(
+          '8.0.11',
+          ''
+        ).installRuntime();
+
+        expect(installedVersion).toBe('8.0.11');
+        expect(process.env['DOTNET_INSTALL_DIR']).toBe(
+          installer.DotnetInstallDir.dirPath
+        );
+        expect(scriptArgs()).toHaveLength(2);
+        expect(scriptArgs()[0]).toContain(arg('Runtime', 'dotnet'));
+        expect(scriptArgs()[1]).toContain(arg('Runtime', 'aspnetcore'));
+        for (const args of scriptArgs()) {
+          expect(args).toContain(arg('Version', '8.0.11'));
+        }
+      });
+
+      it('should install the ASP.NET Core build paired with a prerelease runtime', async () => {
+        const getJsonSpy = jest
+          .spyOn(hc.HttpClient.prototype, 'getJson')
+          .mockResolvedValue({
+            statusCode: 200,
+            headers: {},
+            result: {
+              releases: [
+                {
+                  runtime: {version: '8.0.0-rc.2.23479.6'},
+                  'aspnetcore-runtime': {version: '8.0.0-rc.2.23480.2'}
+                }
+              ]
+            }
+          });
+
+        try {
+          await new installer.DotnetCoreInstaller(
+            '8.0.0-rc.2.23479.6',
+            ''
+          ).installRuntime();
+        } finally {
+          getJsonSpy.mockRestore();
+        }
+
+        expect(scriptArgs()[0]).toContain(arg('Version', '8.0.0-rc.2.23479.6'));
+        expect(scriptArgs()[1]).toContain(arg('Version', '8.0.0-rc.2.23480.2'));
+      });
+
+      it('should reuse a complete local runtime pair when check-latest is false', async () => {
+        readdirSyncSpy.mockReturnValue([
+          {name: '8.0.11', isDirectory: () => true, isSymbolicLink: () => false}
+        ]);
+
+        const installedVersion = await new installer.DotnetCoreInstaller(
+          '8.0.x',
+          '',
+          undefined,
+          undefined,
+          false
+        ).installRuntime();
+
+        expect(installedVersion).toBe('8.0.11');
+        expect(getExecOutputSpy).not.toHaveBeenCalled();
+      });
+
+      describe('check-latest: false preview runtime pairing', () => {
+        const readFileSyncSpy = fs.readFileSync as unknown as jest.Mock;
+        const runtimeVersion = '8.0.0-rc.2.23479.6';
+        const config = (version: string) => () =>
+          JSON.stringify({
+            runtimeOptions: {
+              framework: {name: 'Microsoft.NETCore.App', version}
+            }
+          });
+
+        afterEach(() => readFileSyncSpy.mockReset());
+
+        it.each([
+          ['skip installation for a valid mapping', config(runtimeVersion), 0],
+          [
+            'fall back online for a missing config',
+            () => {
+              throw new Error('ENOENT');
+            },
+            2
+          ],
+          ['fall back online for a malformed config', () => '{', 2],
+          [
+            'fall back online for an absent declared runtime',
+            config('8.0.0-rc.2.23475.1'),
+            2
+          ]
+        ])('should %s', async (_, readConfig, installCalls) => {
+          // The ASP.NET Core preview build differs from the .NET runtime build.
+          readdirSyncSpy.mockImplementation((...args: unknown[]) =>
+            [
+              path.basename(args[0] as string) === 'Microsoft.NETCore.App'
+                ? runtimeVersion
+                : '8.0.0-rc.2.23480.2'
+            ].map(name => ({
+              name,
+              isDirectory: () => true,
+              isSymbolicLink: () => false
+            }))
+          );
+          readFileSyncSpy.mockImplementation(readConfig);
+          const getJsonSpy = jest
+            .spyOn(hc.HttpClient.prototype, 'getJson')
+            .mockRejectedValue(new Error('offline'));
+
+          try {
+            await new installer.DotnetCoreInstaller(
+              runtimeVersion,
+              '',
+              undefined,
+              undefined,
+              false
+            ).installRuntime();
+          } finally {
+            getJsonSpy.mockRestore();
+          }
+
+          expect(getExecOutputSpy).toHaveBeenCalledTimes(installCalls);
+        });
+      });
+
+      it.each([
+        [
+          '8.0.1xx',
+          ` The A.B.Cxx feature band syntax applies only to .NET SDKs and is supported only by 'dotnet-version'.`
+        ],
+        ['abc', '']
+      ])(
+        "should reject '%s' with an error naming 'dotnet-runtime' before installing",
+        async (version, reason) => {
+          await expect(
+            new installer.DotnetCoreInstaller(version, '').installRuntime()
+          ).rejects.toThrow(
+            `The 'dotnet-runtime' was supplied in invalid format: ${version}!${reason} Supported syntax: A.B.C, A.B, A.B.x, A, A.x, latest`
+          );
+          expect(getExecOutputSpy).not.toHaveBeenCalled();
+        }
+      );
     });
 
     describe('addToPath() tests', () => {
@@ -1233,6 +1676,240 @@ describe('installer tests', () => {
         installer.DotnetInstallDir.addToPath();
         const path = process.env['PATH'];
         expect(path).toContain(process.env['DOTNET_INSTALL_DIR']);
+      });
+    });
+
+    describe('install directory fallback tests', () => {
+      // Mock factories re-run on resetModules, so the installer sees new
+      // instances; configure those, not the ones captured at file load.
+      const importInstallerFor = async (
+        platform: 'windows' | 'linux' | 'mac',
+        isWritable: (dir: string) => boolean
+      ) => {
+        platformOverride = platform;
+        jest.resetModules();
+
+        const freshFs = await import('fs');
+        (freshFs.lstatSync as jest.Mock).mockReturnValue({} as Stats);
+        (freshFs.mkdtempSync as jest.Mock).mockImplementation(
+          (...args: unknown[]) => {
+            const prefix = String(args[0]);
+            if (!isWritable(path.dirname(prefix))) {
+              throw Object.assign(new Error('permission denied'), {
+                code: 'EACCES'
+              });
+            }
+            return `${prefix}abc123`;
+          }
+        );
+        (freshFs.rmSync as jest.Mock).mockImplementation(() => {});
+
+        const freshCore = await import('@actions/core');
+        const freshOs = await import('os');
+        const {DotnetInstallDir} = await import('../src/installer.js');
+
+        return {DotnetInstallDir, core: freshCore, fs: freshFs, os: freshOs};
+      };
+
+      const probedDirs = (freshFs: typeof import('fs')) =>
+        (freshFs.mkdtempSync as jest.Mock).mock.calls.map(call =>
+          path.dirname(String(call[0]))
+        );
+
+      beforeEach(() => {
+        delete process.env['DOTNET_INSTALL_DIR'];
+      });
+
+      afterEach(() => {
+        platformOverride = undefined;
+      });
+
+      it(`should use the default location when it is writable`, async () => {
+        const {DotnetInstallDir} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe('/usr/share/dotnet');
+      });
+
+      it(`should fall back to the home directory when the default location is not writable`, async () => {
+        const fallbackPath = path.join(os.homedir(), '.dotnet');
+        const {DotnetInstallDir, core: freshCore} = await importInstallerFor(
+          'linux',
+          dir => dir === fallbackPath
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(fallbackPath);
+        expect(freshCore.warning).toHaveBeenCalled();
+      });
+
+      it(`should reject a dangling symlink instead of probing its writable parent`, async () => {
+        // Resolved, because that is the form the probe receives on every platform.
+        const linkPath = path.resolve('/usr/share/dotnet');
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+        // A dangling link exists for lstat, but nothing can be created under it.
+        (freshFs.mkdtempSync as jest.Mock).mockImplementation(
+          (...args: unknown[]) => {
+            if (path.dirname(String(args[0])) === linkPath) {
+              throw Object.assign(new Error('no such file or directory'), {
+                code: 'ENOENT'
+              });
+            }
+            return `${args[0]}abc123`;
+          }
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(
+          path.join(os.homedir(), '.dotnet')
+        );
+        const probed = probedDirs(freshFs);
+        expect(probed).toContain(linkPath);
+        expect(probed).not.toContain(path.dirname(linkPath));
+      });
+
+      it(`should probe the nearest existing parent when the directory is missing`, async () => {
+        const systemPath = path.resolve('/usr/share/dotnet');
+        const parentPath = path.dirname(systemPath);
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+        // Only the parent exists, so the walk has to climb before probing.
+        (freshFs.lstatSync as jest.Mock).mockImplementation(
+          (...args: unknown[]) =>
+            path.resolve(String(args[0])) === parentPath
+              ? ({} as Stats)
+              : undefined
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe('/usr/share/dotnet');
+        const probed = probedDirs(freshFs);
+        expect(probed).toContain(parentPath);
+        expect(probed).not.toContain(systemPath);
+      });
+
+      it(`should give up at the filesystem root when no ancestor exists`, async () => {
+        const systemPath = path.resolve('/usr/share/dotnet');
+        const homePath = path.join(os.homedir(), '.dotnet');
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+        // Nothing on the system path exists, all the way up to the root.
+        (freshFs.lstatSync as jest.Mock).mockImplementation(
+          (...args: unknown[]) =>
+            systemPath.startsWith(path.resolve(String(args[0])))
+              ? undefined
+              : ({} as Stats)
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(homePath);
+        // The walk hit the root and returned without ever probing.
+        expect(probedDirs(freshFs)).toEqual([homePath]);
+      });
+
+      it(`should not probe a relative default location`, async () => {
+        // An unset HOME makes the macOS default relative, e.g. 'undefined/.dotnet'.
+        delete process.env['HOME'];
+        const homePath = path.join(os.homedir(), '.dotnet');
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'mac',
+          () => true
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(homePath);
+        expect(probedDirs(freshFs)).not.toContain(process.cwd());
+      });
+
+      it(`should not probe a relative default location on Windows`, async () => {
+        // An unset PROGRAMFILES makes the Windows default relative.
+        delete process.env['PROGRAMFILES'];
+        const homePath = path.join(os.homedir(), '.dotnet');
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'windows',
+          () => true
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(homePath);
+        expect(probedDirs(freshFs)).not.toContain(process.cwd());
+      });
+
+      it(`should not treat the filesystem root as a home directory`, async () => {
+        const root = path.parse(process.cwd()).root;
+        const rootDotnet = path.join(root, '.dotnet');
+        // Only the root candidate is writable, so an unguarded run would pick it.
+        const {
+          DotnetInstallDir,
+          os: freshOs,
+          core: freshCore
+        } = await importInstallerFor('linux', dir => dir === rootDotnet);
+        (freshOs.homedir as jest.Mock).mockReturnValue(root);
+
+        expect(DotnetInstallDir.dirPath).toBe('/usr/share/dotnet');
+        expect(freshCore.warning).toHaveBeenCalled();
+      });
+
+      it(`should still report writable when the probe cannot be removed`, async () => {
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+        (freshFs.rmSync as jest.Mock).mockImplementation(() => {
+          throw Object.assign(new Error('device or resource busy'), {
+            code: 'EBUSY'
+          });
+        });
+
+        expect(DotnetInstallDir.dirPath).toBe('/usr/share/dotnet');
+      });
+
+      it(`should keep the shared macOS location and warn when it is not writable`, async () => {
+        // The mac default derives from HOME, homeInstallPath() from os.homedir();
+        // aligning them is what makes both candidates the same path.
+        process.env['HOME'] = os.homedir();
+        const homePath = path.join(os.homedir(), '.dotnet');
+        const {
+          DotnetInstallDir,
+          fs: freshFs,
+          core: freshCore
+        } = await importInstallerFor('mac', () => false);
+
+        expect(DotnetInstallDir.dirPath).toBe(homePath);
+        // One candidate, so it is probed once rather than twice.
+        expect(probedDirs(freshFs)).toEqual([homePath]);
+        expect(freshCore.warning).toHaveBeenCalled();
+      });
+
+      it(`should prefer DOTNET_INSTALL_DIR env.var without probing`, async () => {
+        process.env['DOTNET_INSTALL_DIR'] = path.join(path.sep, 'custom');
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => false
+        );
+
+        expect(DotnetInstallDir.dirPath).toBe(path.join(path.sep, 'custom'));
+        expect(freshFs.mkdtempSync as jest.Mock).not.toHaveBeenCalled();
+      });
+
+      it(`should resolve once, and not before the directory is needed`, async () => {
+        const {DotnetInstallDir, fs: freshFs} = await importInstallerFor(
+          'linux',
+          () => true
+        );
+        const probe = freshFs.mkdtempSync as jest.Mock;
+
+        expect(probe).not.toHaveBeenCalled();
+
+        void DotnetInstallDir.dirPath;
+        const afterFirstRead = probe.mock.calls.length;
+        void DotnetInstallDir.dirPath;
+
+        expect(afterFirstRead).toBeGreaterThan(0);
+        expect(probe.mock.calls.length).toBe(afterFirstRead);
       });
     });
   });
